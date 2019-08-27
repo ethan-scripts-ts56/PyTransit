@@ -14,26 +14,26 @@
 #  You should have received a copy of the GNU General Public License
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-from numpy import atleast_2d, zeros, concatenate, ones, inf
-from numpy.polynomial.legendre import legvander
+from numpy import atleast_2d, zeros, concatenate, ones, inf, full, squeeze, c_
 from numba import njit, prange
 
 from ...param import LParameter, NormalPrior as NP
 
 @njit(parallel=True, fastmath=True)
-def lbaseline(ltimes, lcids, pv, deg):
+def lbaseline(ltimes, lcids, pv, deg, cstart):
     pv = atleast_2d(pv)
     npv = pv.shape[0]
     npt = ltimes.size
-    npl = deg + 1
     bl = zeros((npv, npt))
     for ipt in prange(npt):
-        leg = ones(npl)
         ilc = lcids[ipt]
+        npl = deg[ilc] + 1
+        leg = ones(npl)
         leg[1] = ltimes[ipt]
         for iln in range(npl):
+            icoef = cstart[ilc] + iln
             for ipv in range(npv):
-                bl[ipv, ipt] += pv[ipv, npl*ilc + iln] * leg[iln]
+                bl[ipv, ipt] += pv[ipv, icoef] * leg[iln]
             if iln > 0 and npl > 1:
                 leg[iln+1] = ((2*iln + 1)*ltimes[ipt]*leg[iln] - iln*leg[iln-1] ) / (iln+1)
     return bl
@@ -55,22 +55,24 @@ class LegendreBaseline:
         self._baseline_times = [(t - t.mean()) / t.ptp() for t in self.times]
         self._baseline_timea = concatenate(self._baseline_times)
 
-        self.legendre_poly = [legvander(t, self.nlegendre) for t in self._baseline_times]
-        self.ofluxa = self.ofluxa.astype('d')
+        if isinstance(self.nlegendre, int):
+            self.nlegendre = full(self.nlc, self.nlegendre)
+
+        assert self.nlegendre.size == len(self.times)
 
         bls = []
         for i, tn in enumerate(range(self.nlc)):
             fstd = self.fluxes[i].std()
             bls.append(LParameter(f'bli_{tn}', f'bl_intercept_{tn}', '', NP(1.0, fstd), bounds=(-inf, inf)))
-            for ipoly in range(1, self.nlegendre + 1):
+            for ipoly in range(1, self.nlegendre[i] + 1):
                 bls.append(
                     LParameter(f'bls_{tn}_{ipoly}', f'bl_c_{tn}_{ipoly}', '', NP(0.0, fstd), bounds=(-inf, inf)))
-        self.ps.add_lightcurve_block('baseline', self.nlegendre + 1, self.nlc, bls)
+        self.ps.add_global_block('baseline', bls)
         self._sl_bl = self.ps.blocks[-1].slice
         self._start_bl = self.ps.blocks[-1].start
+        self._bl_coeff_start = c_[[0], [self.nlegendre[:-1]+1]].cumsum()
 
     def baseline(self, pvp):
         """Multiplicative baseline"""
         pvp = atleast_2d(pvp)
-        return lbaseline(self._baseline_timea, self.lcids, pvp[:,self._sl_bl], self.nlegendre)
-
+        return squeeze(lbaseline(self._baseline_timea, self.lcids, pvp[:,self._sl_bl], self.nlegendre, self._bl_coeff_start))
